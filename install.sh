@@ -711,7 +711,7 @@ bypass_scan() {
       }
       # systemd 会把服务名里的特殊字符写成 \x2d 这样的转义（例如模板服务 hysteria-node@3 所在的
       # system-hysteria\x2dnode.slice），这种转义也要接受；除此之外的反斜杠、引号、空格一律拒绝。
-      if (p !~ /^\/([A-Za-z0-9._@:\/-]|\\x[0-9A-Fa-f][0-9A-Fa-f])+$/) return "服务名里有不支持的字符"
+      if (p !~ "^/([A-Za-z0-9._@:/-]|\\\\x[0-9A-Fa-f][0-9A-Fa-f])+$") return "服务名里有不支持的字符"
       if (p ~ /\/(docker|containerd)\.service(\/|$)/ || name ~ /^(docker|containerd)$/) return "Docker 网桥模式的容器无法按程序排除，请改用 host 网络模式"
       if (p ~ /\/(ssh|sshd|dropbear|cron|crond|xl2tpd|l2tp-vps|l2tp-vps-guard|l2tp-vps-watch)\.service(\/|$)/ || p ~ /\/(sshd|ssh|serial-getty|getty)@/) return "这是系统关键服务"
       if (name ~ /^(sshd|dropbear|crond|cron|local|xl2tpd|l2tp-vps|l2tp-vps-guard|l2tp-vps-watch)$/) return "这是系统关键服务"
