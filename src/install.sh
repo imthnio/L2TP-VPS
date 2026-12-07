@@ -643,6 +643,10 @@ case "$host_name" in
   *)
     if ! grep -Eq '^hosts:.*myhostname' /etc/nsswitch.conf 2>/dev/null &&
        ! awk -v h="$host_name" '$1 !~ /^#/ {for(i=2;i<=NF;i++){if($i ~ /^#/)break; if($i==h)f=1}} END{exit !f}' /etc/hosts 2>/dev/null; then
+      # 若原 /etc/hosts 非空且末行缺少换行符，先补换行再追加，避免新行粘在旧行末尾导致卸载时误删原记录。
+      if [ -s /etc/hosts ] && [ -n "$(tail -c 1 /etc/hosts 2>/dev/null || true)" ]; then
+        printf '\n' >> /etc/hosts
+      fi
       printf '127.0.1.1 %s # l2tp-vps\n' "$host_name" >> /etc/hosts
     fi;;
 esac
@@ -709,7 +713,10 @@ if [ -n "$v6" ]; then
   v6out=$(printf '%s' "$v6out" | tr -d '[:space:]')
   [ "$v6out" != "$v6" ] || fatal 'IPv6 仍从 VPS 原生地址出去'
 fi
-# 5. 设置了排除端口时：确认防火墙里有排除规则，并且带排除标记的包确实从原生网卡出去、不进隧道。
+# 5. 确认禁止 L2TP IP 入站的防火墙规则已生效（L2TP 只用于出站，入站只能走 VPS 自己的 IP）。
+nft list chain inet l2tp_vps tunnel_in 2>/dev/null | grep -q "iifname \"$PEER\" counter.*drop" || fatal '禁止 L2TP 入站的防火墙规则（tunnel_in）没有生效；未标记升级成功'
+nft list chain inet l2tp_vps tunnel_forward 2>/dev/null | grep -q "iifname \"$PEER\" counter.*drop" || fatal '禁止 L2TP 转发入站的防火墙规则（tunnel_forward）没有生效；未标记升级成功'
+# 6. 设置了排除端口时：确认防火墙里有排除规则，并且带排除标记的包确实从原生网卡出去、不进隧道。
 #    这里只查路由，不真的拿排除端口去连外网：那样会让这个端口短暂处于 TIME_WAIT，节点可能一时绑定不上。
 if [ -n "$BYPASS_PORTS" ]; then
   nft list chain inet l2tp_vps l2tp_bypass_in 2>/dev/null | grep -q 'dport @bypass_ports' || fatal '排除端口的防火墙规则没有生效；可运行 sudo l2tp-vps ports 0 清空排除端口后重试'
@@ -722,7 +729,7 @@ fi
 printf '%s\n' "$VERSION" > "$STATE/installed-version"
 if [ -f "$0" ]; then cp "$0" "$STATE/install.sh.new" && chmod 600 "$STATE/install.sh.new" && mv "$STATE/install.sh.new" "$STATE/install.sh"; fi
 info "安装/升级成功：${VERSION}；公网出口 ${out}，不是 VPS 原生地址"
-info "本机新连接和节点出站都走 L2TP。SSH 与节点端口仍使用 VPS 原地址 ${NATIVE_IP}。"
+info "L2TP 仅用于出站，已禁止经 L2TP IP 入站；SSH 与节点入站仅使用 VPS 原地址 ${NATIVE_IP}。"
 info '以后重复运行 README 安装命令，或运行 sudo l2tp-vps update，即可升级并保留账号。'
 info '状态：sudo l2tp-vps status；不走 L2TP 的端口：sudo l2tp-vps ports；恢复原生网络：sudo l2tp-vps recover；卸载：sudo shanchu'
 SUCCESS=1

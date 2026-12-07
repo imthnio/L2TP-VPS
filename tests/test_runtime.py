@@ -379,13 +379,54 @@ class BypassTests(unittest.TestCase):
 
     def test_tunnel_is_outbound_only(self):
         out = self.run_sh('render_firewall').stdout
+        self.assertIn('set tunnel_v4 {', out)
+        self.assertIn('set tunnel_v6 {', out)
         for chain in ['tunnel_in', 'tunnel_forward']:
             body = out.split('chain ' + chain + ' {', 1)[1].split('\n  }', 1)[0]
-            self.assertIn('iifname "l2tp-aa" ct state established,related accept', body)
-            self.assertTrue(body.rstrip().endswith('iifname "l2tp-aa" counter drop'), body)
+            self.assertIn('iifname "l2tp-aa" ct direction reply ct state established,related accept', body)
+            self.assertIn('iifname "l2tp-aa" counter drop', body)
+            self.assertIn('iifname != "lo" ip daddr @tunnel_v4 ct direction reply ct state established,related accept', body)
+            self.assertIn('iifname != "lo" ip daddr @tunnel_v4 counter drop', body)
+            self.assertIn('iifname != "lo" ip6 daddr @tunnel_v6 ct direction reply ct state established,related accept', body)
+            self.assertIn('iifname != "lo" ip6 daddr @tunnel_v6 counter drop', body)
         tin = out.split('chain tunnel_in {', 1)[1].split('\n  }', 1)[0]
-        self.assertIn('nd-router-advert', tin)
+        self.assertIn('ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept', tin)
+        self.assertIn('ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept', tin)
         self.assertIn('type filter hook input', tin)
+
+    def test_tunnel_addrs_and_sync_update_nft_sets(self):
+        setup = '''
+ip() {
+  case "$*" in
+    '-4 -o addr show dev l2tp-aa') echo '8: l2tp-aa inet 198.18.0.1 peer 198.18.0.2/32 scope global l2tp-aa';;
+    '-6 -o addr show dev l2tp-aa scope global') echo '8: l2tp-aa inet6 2001:db8:2::1/64 scope global';;
+    *) printf 'IP %s\\n' "$*";;
+  esac
+}
+nft() {
+  case "$*" in
+    'list table inet l2tp_vps') return 0;;
+    '-f -') cat;;
+  esac
+}
+'''
+        rendered = self.run_sh('render_firewall', setup).stdout
+        self.assertIn('elements = { 198.18.0.1 }', rendered)
+        self.assertIn('elements = { 2001:db8:2::1 }', rendered)
+        synced = self.run_sh('sync_tunnel_addrs', setup).stdout
+        self.assertIn('flush set inet l2tp_vps tunnel_v4', synced)
+        self.assertIn('add element inet l2tp_vps tunnel_v4 { 198.18.0.1 }', synced)
+        self.assertIn('flush set inet l2tp_vps tunnel_v6', synced)
+        self.assertIn('add element inet l2tp_vps tunnel_v6 { 2001:db8:2::1 }', synced)
+
+    def test_policy_check_notices_missing_tunnel_chains(self):
+        for missing in ['tunnel_in', 'tunnel_forward']:
+            setup = POLICY_PRESENT.replace(
+                'nft() { return 0; }',
+                f'nft() {{ case "$*" in *"chain inet l2tp_vps {missing}"*) return 1;; esac; return 0; }}'
+            )
+            out = self.run_sh('policy_missing && echo MISSING || echo OK', setup).stdout
+            self.assertIn('MISSING', out, missing)
 
     def test_hybrid_cgroup_mount_is_found(self):
         (self.d/'cgroup/cgroup.controllers').unlink()

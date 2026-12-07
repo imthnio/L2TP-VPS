@@ -190,8 +190,14 @@ Server((sys.argv[1],int(sys.argv[2])),Handler).serve_forever()
         assert marked_in_service('0x24681','203.0.113.1','18080')=='198.18.0.1'
         assert curl(server,'http://192.0.2.10:18081')=='192.0.2.20'
         # L2TP is outbound only: nobody may connect in through the tunnel address, excluded port or not.
+        assert '198.18.0.1' in ns(client,'nft','list','set','inet','l2tp_vps','tunnel_v4').stdout
         curl(server,'http://198.18.0.1:18081',okay=False)
         curl(server,'http://198.18.0.1:18083',okay=False)
+        # Even if packets addressed to the tunnel IP arrive via the native NIC (weak-host model with rp_filter=0), they must be dropped.
+        ns(server,'ip','route','replace','198.18.0.1/32','via','192.0.2.10','dev','eth0')
+        curl(server,'http://198.18.0.1:18081',okay=False)
+        ns(server,'ip','route','del','198.18.0.1/32','via','192.0.2.10','dev','eth0')
+        assert curl(server,'http://192.0.2.10:18081')=='192.0.2.20'
         # Old kernels: nft cannot match the service, so iptables' cgroup match takes over.
         run('nsenter','--net=/run/netns/'+client,'/bin/sh','-c',prefix.replace(str(library),str(old_kernel))+"bypass_scan() { printf '%s\\n' 'ok|/"+cgroup_dir.name+"|18081'; }\nguard")
         assert 'cgroupv2' not in ns(client,'nft','list','table','inet','l2tp_vps').stdout

@@ -44,15 +44,30 @@ render_firewall() {
   bypass_in=; bypass_out=; bypass_nat=; bypass_accept=; bypass_elements=; bypass_cg=
   mark_rules
   if bypass_on; then bypass_rules; fi
-  # flush table 不会清空集合里的旧端口，所以先确保集合存在，再单独清空，最后写入这次的端口。
+  # flush table 不会清空集合里的旧端口/旧地址，所以先确保集合存在，再单独清空，最后写入本次内容。
+  tun_v4_elements=; tun_v6_elements=
+  tun_v4=$(tunnel_addrs -4); [ -z "$tun_v4" ] || tun_v4_elements="
+    elements = { $tun_v4 }"
+  tun_v6=$(tunnel_addrs -6); [ -z "$tun_v6" ] || tun_v6_elements="
+    elements = { $tun_v6 }"
   cat <<EOF
 add table inet l2tp_vps
 flush table inet l2tp_vps
 add set inet l2tp_vps bypass_ports { type inet_service; flags interval; }
 flush set inet l2tp_vps bypass_ports
+add set inet l2tp_vps tunnel_v4 { type ipv4_addr; }
+flush set inet l2tp_vps tunnel_v4
+add set inet l2tp_vps tunnel_v6 { type ipv6_addr; }
+flush set inet l2tp_vps tunnel_v6
 table inet l2tp_vps {
   set bypass_ports {
     type inet_service; flags interval;$bypass_elements
+  }
+  set tunnel_v4 {
+    type ipv4_addr;$tun_v4_elements
+  }
+  set tunnel_v6 {
+    type ipv6_addr;$tun_v6_elements
   }
   chain l2tp_bypass_in {
     type filter hook prerouting priority mangle; policy accept;$bypass_in
@@ -101,22 +116,51 @@ table inet l2tp_vps {
     counter reject with icmpx type admin-prohibited
   }
   # L2TP 只用来出站：别人用 L2TP 出口 IP 连进来的新连接一律丢弃（连本机的和要转发的都算），
-  # 只收本机先发出去的连接的回包。入站只走 VPS 自己的 IP。
-  # 例外：IPv6 自动配置要用的路由器通告、邻居发现和 DHCPv6 回复，不放行的话隧道拿不到 IPv6 地址。
+  # 只收本机/内网先发出去的连接的回包。入站只能用 VPS 自己的 IP。
+  # 除了拦从隧道网卡 l2tp-aa 进来的新连接，也拦从其他非回环网卡进来但目的地址是隧道 IP 的包（防止 rp_filter=0 下的弱主机绕过）。
+  # 例外：IPv6 自动配置要用的路由器通告、邻居发现（限定跳数 255）和链路本地 DHCPv6 回复，不放行的话隧道拿不到 IPv6 地址。
   chain tunnel_in {
     type filter hook input priority 0; policy accept;
-    iifname "$PEER" ct state established,related accept
-    iifname "$PEER" icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
-    iifname "$PEER" udp sport 547 udp dport 546 accept
+    iifname "$PEER" ct direction reply ct state established,related accept
+    iifname "$PEER" ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    iifname "$PEER" ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept
     iifname "$PEER" counter drop
+    iifname != "lo" ip daddr @tunnel_v4 ct direction reply ct state established,related accept
+    iifname != "lo" ip daddr @tunnel_v4 counter drop
+    iifname != "lo" ip6 daddr @tunnel_v6 ct direction reply ct state established,related accept
+    iifname != "lo" ip6 daddr @tunnel_v6 counter drop
   }
   chain tunnel_forward {
     type filter hook forward priority 0; policy accept;
-    iifname "$PEER" ct state established,related accept
+    iifname "$PEER" ct direction reply ct state established,related accept
     iifname "$PEER" counter drop
+    iifname != "lo" ip daddr @tunnel_v4 ct direction reply ct state established,related accept
+    iifname != "lo" ip daddr @tunnel_v4 counter drop
+    iifname != "lo" ip6 daddr @tunnel_v6 ct direction reply ct state established,related accept
+    iifname != "lo" ip6 daddr @tunnel_v6 counter drop
   }
 }
 EOF
+}
+# tunnel_addrs -4|-6：列出隧道网卡 l2tp-aa 当前的全局 IPv4/IPv6 地址（逗号空格分隔），用于封锁发往 L2TP IP 的入站。
+tunnel_addrs() {
+  if [ "$1" = -4 ]; then
+    ip -4 -o addr show dev "$PEER" 2>/dev/null | awk '{split($4,a,"/"); if (a[1] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && !seen[a[1]]++) printf "%s%s", (n++ ? ", " : ""), a[1]}' || true
+  else
+    ip -6 -o addr show dev "$PEER" scope global 2>/dev/null | awk '{split($4,a,"/"); if (a[1] ~ /^[0-9A-Fa-f:]+$/ && !seen[a[1]]++) printf "%s%s", (n++ ? ", " : ""), a[1]}' || true
+  fi
+}
+# sync_tunnel_addrs：把隧道网卡 l2tp-aa 当前的 IPv4/IPv6 地址同步到防火墙集合 tunnel_v4/tunnel_v6。
+sync_tunnel_addrs() {
+  nft list table inet l2tp_vps >/dev/null 2>&1 || return 0
+  tun_v4=$(tunnel_addrs -4)
+  tun_v6=$(tunnel_addrs -6)
+  {
+    printf 'flush set inet l2tp_vps tunnel_v4\n'
+    [ -z "$tun_v4" ] || printf 'add element inet l2tp_vps tunnel_v4 { %s }\n' "$tun_v4"
+    printf 'flush set inet l2tp_vps tunnel_v6\n'
+    [ -z "$tun_v6" ] || printf 'add element inet l2tp_vps tunnel_v6 { %s }\n' "$tun_v6"
+  } | nft -f - 2>/dev/null || true
 }
 # ---------- 排除端口（不走 L2TP 的端口） ----------
 # 用户在 $STATE/bypass-ports 里列出的端口（如 1112、2000-2010），无论跑网站还是节点，都用 VPS 自己的 IP，
@@ -424,8 +468,9 @@ bypass_refresh() {
     return 0
   fi
   scan=$(bypass_scan)
+  root=$(cgroot 2>/dev/null || true)
   sig=$(printf '%s\n' "$scan" | awk -F'|' '$1 == "ok" {print $2}' | while IFS= read -r path; do
-    printf '%s %s\n' "$path" "$(ls -di "$(cgroot)$path" 2>/dev/null | awk '{print $1}')"
+    printf '%s %s\n' "$path" "$(ls -di "${root}$path" 2>/dev/null | awk '{print $1}')"
   done)
   # 扫描结果本身也算进去：新启动的服务被拒绝、拒绝原因变了时，按程序排除的规则虽然不用改，
   # 但 status/ports 显示的结果要跟着更新，否则会一直显示"没有程序在监听"这样的旧信息。
@@ -624,7 +669,7 @@ bypass_sport_rule() {
 }
 # endpoint_route：让发往 L2TP 服务器的包走原生网卡（隧道自己必须从原生网络出去），并刷新备用原生路由。
 endpoint_route() {
-  route=$(ip -4 route show default table main | awk -v nic="$NATIVE_IF" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==nic) {print; exit}}')
+  route=$(ip -4 route show default table main 2>/dev/null | awk -v nic="$NATIVE_IF" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==nic) {print; exit}}' || true)
   gateway=$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="via") {print $(i+1); exit}}')
   [ -n "$route" ] || fatal '原生默认路由尚未就绪'
   if [ -n "$gateway" ]; then
@@ -637,26 +682,29 @@ endpoint_route() {
 peer_up() {
   # peer_up：pppd 拨通时由 /etc/ppp/ip-up.d/10-l2tp-vps 调用。参数：$1 网卡名 … $6 ipparam。
   # 网卡名是 l2tp-aa 且 ipparam 是 l2tp-vps 才处理，机器上别的 PPP 连接（如 ppp0）不会被误用。
-  # 做的事：在隧道表加默认路由 dev l2tp-aa metric 100，从此新连接都走隧道。
+  # 做的事：在隧道表加默认路由 dev l2tp-aa metric 100，从此新连接都走隧道，并同步隧道 IP 到禁入站集合。
   [ "${1:-}" = "$PEER" ] && [ "${6:-}" = "$TAG" ] && [ ! -f "$STATE/disabled" ] || return 0
   ip -4 route replace default dev "$PEER" metric 100 table "$TABLE"
   sysctl -w "net.ipv4.conf.$PEER.rp_filter=0" >/dev/null || true
   sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null || true
   sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null || true
+  sync_tunnel_addrs
   peer_v6 "$@"
 }
-# peer_v6：隧道网卡拿到了全局 IPv6 地址，才让 IPv6 也走隧道；否则 IPv6 保持被挡住。
+# peer_v6：隧道网卡拿到了全局 IPv6 地址，才让 IPv6 也走隧道；否则 IPv6 保持被挡住。同时同步隧道地址到禁入站集合。
 peer_v6() {
   [ "${1:-}" = "$PEER" ] && [ "${6:-}" = "$TAG" ] && [ ! -f "$STATE/disabled" ] || return 0
   if ip -6 addr show dev "$PEER" scope global 2>/dev/null | grep -q 'inet6'; then
     ip -6 route replace default dev "$PEER" metric 100 table "$TABLE"
+    sync_tunnel_addrs
   fi
 }
-# peer_down：断线时撤掉隧道默认路由。新连接会被拒绝（断线保护），不会改走原生网卡。
+# peer_down：断线时撤掉隧道默认路由并清空隧道禁入站地址集合。新连接会被拒绝（断线保护），不会改走原生网卡。
 peer_down() {
   [ "${1:-}" = "$PEER" ] && [ "${6:-}" = "$TAG" ] || return 0
   ip -4 route del default dev "$PEER" metric 100 table "$TABLE" 2>/dev/null || true
   ip -6 route del default dev "$PEER" metric 100 table "$TABLE" 2>/dev/null || true
+  sync_tunnel_addrs
 }
 # service：重启/停止本项目的拨号服务，兼容 systemd 和 OpenRC。
 service() {
@@ -672,9 +720,12 @@ worker() {
   su -s /bin/sh -c "/bin/sh $task" l2tp-fetch
 }
 # resolve：用维护账号向 1.1.1.1 / 9.9.9.9 查询服务器域名，输出一个 IPv4。服务器本来就是 IP 时原样输出。
-resolve() {
-  case "$SERVER" in *[!0-9.]* ) ;; *) printf '%s\n' "$SERVER"; return;; esac
+resolve() (
+  case "$SERVER" in *[!0-9.]* ) ;; *) printf '%s\n' "$SERVER"; exit 0;; esac
   tmp=$(mktemp -d /tmp/l2tp-resolve.XXXXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   chmod 755 "$tmp"
   cat > "$tmp/worker" <<EOF
 #!/bin/sh
@@ -683,7 +734,6 @@ printf '%s\\n' "\$out" | grep -q '^Name:' && printf '%s\\n' "\$out" || timeout 1
 EOF
   chmod 755 "$tmp/worker"
   result=$(worker "$tmp/worker" 2>/dev/null || true)
-  rm -rf "$tmp"
   # 如果当前在用的 IP 仍在解析结果里就继续用它，不因为 DNS 返回顺序变了就重新拨号。
   picked=$(printf '%s\n' "$result" | awk '
     function valid(x, a,n,i) { n=split(x,a,"."); if(n!=4)return 0; for(i=1;i<=4;i++)if(a[i]!~/^[0-9]+$/||a[i]>255)return 0; return 1 }
@@ -695,7 +745,7 @@ EOF
   else
     printf '%s\n' "$picked" | awk 'NF {print; exit}'
   fi
-}
+)
 # fetch：用维护账号下载文件（升级用）。只允许本项目官方仓库的地址，防止被拿去下载别的东西。
 # 下载的内容先存在维护账号自己的临时目录里，成功后再由 root 复制到目标位置。
 fetch() (
@@ -747,8 +797,10 @@ legacy_source_rule() {
   return 1
 }
 policy_missing() {
-  # policy_missing：检查保护是否完整。防火墙表还在，但策略规则被 networkd 等程序删掉的情况也要发现。
+  # policy_missing：检查保护是否完整。防火墙表还在，但链或策略规则被别的程序删掉的情况也要发现。
   nft list table inet l2tp_vps >/dev/null 2>&1 || return 0
+  nft list chain inet l2tp_vps tunnel_in >/dev/null 2>&1 || return 0
+  nft list chain inet l2tp_vps tunnel_forward >/dev/null 2>&1 || return 0
   legacy_source_rule && return 0
   # 8900 丢了时维护账号走不了原生网络，隧道断开后就没法重新解析域名，也没法升级。
   ip -4 rule show pref 8900 | grep -q "uidrange $FETCH_UID-$FETCH_UID" || return 0
@@ -836,8 +888,9 @@ watch() {
     tick=0
     # refresh 在子进程里运行，若它发现域名换了 IP 并改写了 net.env，后面要重新 load 一次才能拿到新 IP。
     (load; refresh; load; restore_policy; endpoint_route; ensure_peer_route) || true
-    # 隧道的 IPv6 地址可能晚一些才分配到，每轮都检查一次。
+    # 隧道的 IPv6 地址可能晚一些才分配到，每轮都检查一次，并同步隧道 IP 到禁入站集合。
     peer_v6 "$PEER" '' '' '' '' "$TAG" || true
+    sync_tunnel_addrs || true
   done
 }
 # stop_services：停止并取消开机启动本项目的三个服务。
@@ -1125,7 +1178,7 @@ case "$cmd" in
   legacy-cleanup) legacy_routes;;
   guard) guard;; route) endpoint_route;;
   up) peer_up "$@";; down) peer_down "$@";; v6-up) peer_v6 "$@";;
-  v6-down) [ "${1:-}" != "$PEER" ] || [ "${6:-}" != "$TAG" ] || ip -6 route del default dev "$PEER" metric 100 table "$TABLE" 2>/dev/null || true;;
+  v6-down) [ "${1:-}" != "$PEER" ] || [ "${6:-}" != "$TAG" ] || { ip -6 route del default dev "$PEER" metric 100 table "$TABLE" 2>/dev/null || true; sync_tunnel_addrs; };;
   fetch) [ "$#" = 2 ] || fatal 'fetch 参数错误'; fetch "$@";;
   resolve) resolve;; refresh) refresh;; watch) watch;;
   recover) recover;; uninstall) uninstall;; update) update;; rollback) rollback;; status) status;;

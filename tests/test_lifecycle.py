@@ -41,8 +41,9 @@ elif cmd=='nft':
  elif 'delete' in args: s['guard']=False;save()
  else:
   rules=sys.stdin.read()
-  # Program-level bypass batches only touch one chain; they never install the guard.
+  # Program-level bypass batches and tunnel set syncs never replace the full guard table.
   if rules.startswith('flush chain'): s['cg']=rules
+  elif rules.startswith('flush set'): s['sets']=rules
   else: s['guard']=True; s['rules']=rules
   save()
 elif cmd=='ss': pass
@@ -152,7 +153,9 @@ class LifecycleTests(unittest.TestCase):
   self.assertIn('elements = { 3000 }',self.model()['rules'])
   r=self.runtime('ports','0');self.assertEqual(r.returncode,0,r.stderr)
   self.assertNotIn('ct mark set 0x24682',self.model()['rules'])
-  self.assertNotIn('elements',self.model()['rules'])
+  bypass_set=self.model()['rules'].split('set bypass_ports {',1)[1].split('}',1)[0]
+  self.assertNotIn('elements',bypass_set)
+  self.assertIn('elements = { 198.51.100.10 }',self.model()['rules'])
   # The direct-route mark stays: tools like WireGuard rely on it without any excluded port.
   self.assertTrue(any('pref 8906' in x for x in self.model().get('rules_ip',[])))
   # recover keeps the setting for the next install but removes every rule.
@@ -336,5 +339,11 @@ class LifecycleTests(unittest.TestCase):
   self.assertEqual(self.pppd_unquote(options,'password'),password)
   self.assertEqual(self.pppd_unquote(options,'user'),user)
   self.assertEqual((self.d/'etc/l2tp-vless/password').read_text(),password+'\n')
+
+ def test_hosts_without_trailing_newline_is_preserved_on_recover(self):
+  (self.d/'etc/hosts').write_text('127.0.0.1 localhost')
+  self.install()
+  r=self.runtime('recover');self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual((self.d/'etc/hosts').read_text().strip(),'127.0.0.1 localhost')
 
 if __name__=='__main__':unittest.main(verbosity=2)

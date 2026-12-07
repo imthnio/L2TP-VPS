@@ -35,7 +35,7 @@ fetch() {
   [ -n "$addr" ] || return 1
   host=${url#https://}; host=${host%%/*}
   dns=$(curl -4 --noproxy '*' --interface "$addr" -fsS --connect-timeout 10 --max-time 20 -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=$host&type=A") || return 1
-  resolved=$(printf '%s' "$dns" | tr ',' '\n' | sed -n 's/.*"data":[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -1)
+  resolved=$(printf '%s' "$dns" | tr ',' '\n' | sed -n 's/.*"data":[[:space:]]*"\([0-9][0-9.]*\.[0-9][0-9.]*\)".*/\1/p' | head -1)
   [ -n "$resolved" ] || return 1
   curl -4 --noproxy '*' --interface "$addr" --resolve "$host:443:$resolved" --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 10 --max-time 60 --retry 1 -o "$dest" "$url"
 }
